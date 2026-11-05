@@ -798,5 +798,51 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
   :bind
   ("C-c n u" . org-roam-ui-mode))
 
+;; Backlink counts: a superscript number after each [[id:...]] link, giving
+;; how many notes link to its target (the same count as the Backlinks list).
+;; Overlays, so the file text is untouched.  Counts refresh when the text is
+;; refontified; `M-x jit-lock-refontify' picks up changes made elsewhere.
+(defconst my-org-superscript-digits "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+(defun my-org-backlink-count (id)
+  "Number of notes with an id link to ID."
+  (length (org-roam-db-query [:select-distinct source :from links
+                              :where (and (= dest $s1) (= type "id"))]
+                             id)))
+
+(defun my-org-backlink-counts-annotate (beg end)
+  "Put a superscript backlink count after each id link between BEG and END."
+  (save-excursion
+    (save-match-data
+      ;; Whole lines, so an overlay at a line's end is always inside one region.
+      (setq beg (progn (goto-char beg) (line-beginning-position))
+            end (progn (goto-char end) (line-end-position)))
+      (dolist (ov (overlays-in beg (min (point-max) (1+ end))))
+        (when (overlay-get ov 'my-org-backlink-count)
+          (delete-overlay ov)))
+      (goto-char beg)
+      (while (re-search-forward "\\[\\[id:\\([^]]+\\)\\]\\(?:\\[[^]]*\\]\\)?\\]" end t)
+        (let ((n (my-org-backlink-count (match-string-no-properties 1))))
+          (when (> n 0)
+            (let ((ov (make-overlay (match-end 0) (match-end 0))))
+              (overlay-put ov 'my-org-backlink-count t)
+              (overlay-put ov 'after-string
+                           (propertize
+                            (concat (mapcar (lambda (c) (aref my-org-superscript-digits (- c ?0)))
+                                            (number-to-string n)))
+                            'face 'shadow)))))))))
+
+(define-minor-mode my-org-backlink-counts-mode
+  "Show a superscript backlink count after each id link."
+  :lighter nil
+  (if my-org-backlink-counts-mode
+      (jit-lock-register #'my-org-backlink-counts-annotate)
+    (jit-lock-unregister #'my-org-backlink-counts-annotate)
+    (remove-overlays (point-min) (point-max) 'my-org-backlink-count t))
+  (jit-lock-refontify))
+
+(add-hook 'org-mode-hook
+          (lambda () (when (org-roam-file-p) (my-org-backlink-counts-mode 1))))
+
 (provide 'init-org)
 ;;; init-org.el ends here
