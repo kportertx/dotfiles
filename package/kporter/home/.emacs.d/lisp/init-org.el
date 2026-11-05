@@ -823,14 +823,18 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
   ("C-c n u" . org-roam-ui-mode))
 
 ;; Backlink counts: a superscript number after each [[id:...]] link, giving
-;; how many notes link to its target (the same count as the Backlinks list).
+;; how many other notes link to its target; the note being viewed is not
+;; counted, and a count of 0 is not shown.
 ;; Overlays, so the file text is untouched.  Counts refresh when the text is
 ;; refontified; `M-x jit-lock-refontify' picks up changes made elsewhere.
-(defun my-org-backlink-count (id)
-  "Number of notes with an id link to ID."
-  (length (org-roam-db-query [:select-distinct source :from links
-                              :where (and (= dest $s1) (= type "id"))]
-                             id)))
+(defun my-org-backlink-count (id file)
+  "Number of notes other than FILE with an id link to ID."
+  (length (org-roam-db-query [:select-distinct links:source :from links
+                              :left-join nodes :on (= links:source nodes:id)
+                              :where (and (= links:dest $s1)
+                                          (= links:type "id")
+                                          (!= nodes:file $s2))]
+                             id file)))
 
 (defun my-org-backlink-counts-annotate (beg end)
   "Put a superscript backlink count after each id link between BEG and END."
@@ -844,7 +848,8 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
           (delete-overlay ov)))
       (goto-char beg)
       (while (re-search-forward "\\[\\[id:\\([^]]+\\)\\]\\(?:\\[[^]]*\\]\\)?\\]" end t)
-        (let ((n (my-org-backlink-count (match-string-no-properties 1))))
+        (let ((n (my-org-backlink-count (match-string-no-properties 1)
+                                        (file-truename buffer-file-name))))
           (when (> n 0)
             (let ((ov (make-overlay (match-end 0) (match-end 0))))
               (overlay-put ov 'my-org-backlink-count t)
