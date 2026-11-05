@@ -802,8 +802,6 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
 ;; how many notes link to its target (the same count as the Backlinks list).
 ;; Overlays, so the file text is untouched.  Counts refresh when the text is
 ;; refontified; `M-x jit-lock-refontify' picks up changes made elsewhere.
-(defconst my-org-superscript-digits "⁰¹²³⁴⁵⁶⁷⁸⁹")
-
 (defun my-org-backlink-count (id)
   "Number of notes with an id link to ID."
   (length (org-roam-db-query [:select-distinct source :from links
@@ -827,10 +825,12 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
             (let ((ov (make-overlay (match-end 0) (match-end 0))))
               (overlay-put ov 'my-org-backlink-count t)
               (overlay-put ov 'after-string
-                           (propertize
-                            (concat (mapcar (lambda (c) (aref my-org-superscript-digits (- c ?0)))
-                                            (number-to-string n)))
-                            'face 'shadow)))))))))
+                           ;; Small raised digits, not Unicode superscripts: in a
+                           ;; monospace font each of those takes a full cell,
+                           ;; so "79" renders as "7 9".
+                           (propertize (number-to-string n)
+                                       'face '(:inherit shadow :height 0.7)
+                                       'display '(raise 0.4))))))))))
 
 (define-minor-mode my-org-backlink-counts-mode
   "Show a superscript backlink count after each id link."
