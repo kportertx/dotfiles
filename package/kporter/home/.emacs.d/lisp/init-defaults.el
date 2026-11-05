@@ -60,6 +60,7 @@
   (initial-major-mode 'fundamental-mode)    ; No need to have an Elisp buffer when starting up
   (kill-do-not-save-duplicates t)
   (load-prefer-newer t)
+  (minibuffer-follows-selected-frame nil)   ; Prompt stays on the frame that started it; see `my/minibuffer-modal-in-frame'.
   (read-process-output-max (* 1024 1024))   ; Increase the amount of data which Emacs reads from the process
   (save-interprogram-paste-before-kill t)
   (scroll-conservatively 101)               ; Improve performance while scrolling.

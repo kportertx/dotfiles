@@ -1099,6 +1099,20 @@ Marquees the label text if it would overflow the panel width."
 ;; C-x r w ;; save a layout
 ;; C-x r j ;; load a layout
 
+;; Minibuffer prompts are modal only in the frame that started them: focus is
+;; pulled back into the prompt there, while other frames stay usable (and may
+;; open their own prompts).  Relies on `minibuffer-follows-selected-frame' nil
+;; and `enable-recursive-minibuffers' t, both set in init-defaults.
+(defun my/minibuffer-modal-in-frame (frame)
+  "Keep focus in the active minibuffer while it belongs to FRAME."
+  (let ((mb (active-minibuffer-window)))
+    (when (and mb
+               (eq (window-frame mb) frame)
+               (not (eq (frame-selected-window frame) mb)))
+      (select-window mb))))
+
+(add-hook 'window-selection-change-functions #'my/minibuffer-modal-in-frame)
+
 (use-package read-aloud
   :ensure t
   :bind
