@@ -844,5 +844,26 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
 (add-hook 'org-mode-hook
           (lambda () (when (org-roam-file-p) (my-org-backlink-counts-mode 1))))
 
+;; Other notes' edits change these counts, so refontify (lazily: only text on
+;; screen is redone) every buffer with the mode on after the database changes.
+;; Debounced: a sync touching many files triggers one refresh.
+(defvar my-org-backlink-counts-timer nil)
+
+(defun my-org-backlink-counts-refresh ()
+  (setq my-org-backlink-counts-timer nil)
+  (dolist (buf (buffer-list))
+    (with-current-buffer buf
+      (when my-org-backlink-counts-mode
+        (jit-lock-refontify)))))
+
+(defun my-org-backlink-counts-schedule-refresh (&rest _)
+  (when (timerp my-org-backlink-counts-timer)
+    (cancel-timer my-org-backlink-counts-timer))
+  (setq my-org-backlink-counts-timer
+        (run-with-timer 1 nil #'my-org-backlink-counts-refresh)))
+
+(advice-add 'org-roam-db-update-file :after #'my-org-backlink-counts-schedule-refresh)
+(advice-add 'org-roam-db-clear-file :after #'my-org-backlink-counts-schedule-refresh)
+
 (provide 'init-org)
 ;;; init-org.el ends here
