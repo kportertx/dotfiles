@@ -15,7 +15,10 @@
             (buffer-list)))
 
 (defun my/eglot-fallback-xref-backend ()
-  (when (and (not (eglot-current-server)) (my/eglot-any-c-buffer))
+  ;; eglot is autoloaded lazily; if not loaded yet there is no server to proxy.
+  (when (and (featurep 'eglot)
+             (not (eglot-current-server))
+             (my/eglot-any-c-buffer))
     'my-eglot-any))
 
 (cl-defmethod xref-backend-definitions ((_backend (eql my-eglot-any)) identifier)
