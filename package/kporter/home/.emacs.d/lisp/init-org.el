@@ -124,6 +124,17 @@ heading at the enclosing heading's level, or is cleared if there is none."
         ((org-at-heading-p) (org-do-promote))
         (t (org-shifttab))))
 
+(defun my-org-title-demote ()
+  "Demote the heading at point with its subtree, at most one level below the
+previous heading."
+  (let ((prev (save-excursion
+                (beginning-of-line)
+                (and (re-search-backward org-outline-regexp-bol nil t)
+                     (org-outline-level)))))
+    (if (and prev (<= (org-current-level) prev))
+        (save-excursion (org-demote-subtree))
+      (message "A heading can be at most one level below the previous one"))))
+
 (defun my-org-star-dwim (n)
   "Self-insert `*', with two exceptions at the start of a line's text.
 On a heading title, add a level.  On a list item, turn it into a heading at
@@ -132,7 +143,7 @@ the enclosing heading's level."
   (cond
    ((/= n 1) (self-insert-command n))
    ((looking-back "^\\*+ " (line-beginning-position))
-    (save-excursion (beginning-of-line) (insert "*")))
+    (my-org-title-demote))
    ((and (looking-back "^[ \t]*[-+] " (line-beginning-position))
          (org-current-level)
          (not (org-in-src-block-p)))
@@ -149,12 +160,24 @@ the enclosing heading's level."
              (insert "- "))
     (self-insert-command n)))
 
-(defun my-org-backspace-dwim (n)
-  "Backspace, except at the start of a level 2+ heading title: drop a level."
+(defun my-org-space-dwim (n)
+  "Self-insert SPC, except at the start of a heading title: add a level."
   (interactive "p")
-  (if (and (= n 1) (looking-back "^\\*\\*+ " (line-beginning-position)))
-      (save-excursion (beginning-of-line) (delete-char 1))
-    (org-delete-backward-char n)))
+  (if (and (= n 1) (looking-back "^\\*+ " (line-beginning-position)))
+      (my-org-title-demote)
+    (self-insert-command n)))
+
+(defun my-org-backspace-dwim (n)
+  "Backspace, except at the start of a heading title.
+Level 2+: drop a level.  Level 1: delete the stars too."
+  (interactive "p")
+  (cond
+   ((/= n 1) (org-delete-backward-char n))
+   ((looking-back "^\\* " (line-beginning-position))
+    (delete-region (line-beginning-position) (point)))
+   ((looking-back "^\\*\\*+ " (line-beginning-position))
+    (save-excursion (beginning-of-line) (delete-char 1)))
+   (t (org-delete-backward-char n))))
 
 (defvar my-word-freq-stopwords
   (let ((h (make-hash-table :test 'equal)))
@@ -429,11 +452,11 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
      (todo priority-down category-down)
      (tags category-down priority-down)
      (search category-down)))
-  (org-todo-keywords '((sequence "TODO(t)" "QUESTION(q)" "|" "DONE(d)" "CANCELLED(c@)")))
+  (org-todo-keywords '((sequence "TODO(t)" "IN-PROGRESS(i)" "QUESTION(q)" "|" "DONE(d)" "CANCELLED(c@)")))
   (org-tag-alist '(("do_now" . ?1) ("schedule" . ?2) ("delegate" . ?3) ("later" . ?4)))
   (org-agenda-custom-commands
    '(("q" "Eisenhower quadrants"
-      ((todo "TODO"
+      ((todo "TODO|IN-PROGRESS"
              ((org-agenda-overriding-header "")
               (org-super-agenda-groups
                '((:name "Do now" :tag "do_now")
@@ -454,6 +477,7 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
         ("<backtab>" . my-org-promote-dwim)
         ("*" . my-org-star-dwim)
         ("-" . my-org-dash-dwim)
+        ("SPC" . my-org-space-dwim)
         ("DEL" . my-org-backspace-dwim)
         ("C-<tab>" . org-cycle)
         ("C-S-<tab>" . org-shifttab)
