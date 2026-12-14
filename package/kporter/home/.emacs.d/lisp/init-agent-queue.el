@@ -240,6 +240,17 @@ signals, the prompt returns to its old place in the queue."
   (my-agent-queue--take-selected)
   (my-agent-queue-refresh))
 
+;;; Copy
+
+(defun my-agent-queue-copy ()
+  "Copy the whole text of the selected queued prompt to the kill ring."
+  (interactive)
+  (let* ((prompts (my-agent-queue--require-queue))
+         (text (nth (min my-agent-queue--selected (1- (length prompts)))
+                    prompts)))
+    (kill-new (substring-no-properties text))
+    (message "Copied queued prompt")))
+
 ;;; Reordering
 
 (defun my-agent-queue--move (from to)
@@ -313,12 +324,13 @@ A drag that starts or ends off the stack changes nothing."
                      event
                      (list "Queued prompt"
                            (list ""
+                                 '("Copy" . my-agent-queue-copy)
                                  '("Steer" . my-agent-queue-steer)
                                  '("Delete" . my-agent-queue-remove)
                                  '("Move up" . my-agent-queue-move-up)
                                  '("Move down" . my-agent-queue-move-down))))))
         (when choice
-          (call-interactively (car choice)))))))
+          (call-interactively choice))))))
 
 ;;; Keys
 
