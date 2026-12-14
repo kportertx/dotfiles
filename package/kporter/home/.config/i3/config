@@ -199,3 +199,6 @@ bar {
         status_command i3status
         font pango:DejaVu Sans Mono 6
 }
+
+# Flameshot region capture
+bindsym $mod+F12 exec --no-startup-id flameshot gui
