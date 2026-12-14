@@ -91,5 +91,7 @@
   :if
   (display-graphic-p))
 
+(require 'init-buffer-menu)
+
 (provide 'init-theme)
 ;;; init-theme.el ends here
