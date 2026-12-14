@@ -473,8 +473,9 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
      (todo priority-down category-down)
      (tags category-down priority-down)
      (search category-down)))
-  (org-todo-keywords '((sequence "TODO(t)" "IN-PROGRESS(i)" "QUESTION(q)" "|" "DONE(d)" "CANCELLED(c@)")))
-  (org-todo-keyword-faces '(("IN-PROGRESS" . (:foreground "yellow" :weight bold))))
+  (org-todo-keywords '((sequence "TODO(t)" "IN-PROGRESS(i)" "QUESTION(q)" "|" "DONE(d)" "REJECTED(r@)" "CANCELLED(c@)")))
+  (org-todo-keyword-faces '(("IN-PROGRESS" . (:foreground "yellow" :weight bold))
+                            ("REJECTED" . (:foreground "red" :weight bold))))
   ;; Stamp CLOSED: [date time] when an item moves to a done state.
   (org-log-done 'time)
   (org-tag-alist '(("do_now" . ?1) ("schedule" . ?2) ("delegate" . ?3) ("later" . ?4)))
@@ -621,7 +622,8 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
      (?D . shadow)))
   ;; org-modern draws keywords as labels and ignores `org-todo-keyword-faces'.
   (org-modern-todo-faces
-   '(("IN-PROGRESS" :background "yellow" :foreground "black")))
+   '(("IN-PROGRESS" :background "yellow" :foreground "black")
+     ("REJECTED" :background "red" :foreground "white")))
   ;; Same glyphs as the defaults, 30% larger so the box reads at a glance.
   (org-modern-checkbox
    '((?X . #("☑" 0 1 (face (:height 1.3))))
