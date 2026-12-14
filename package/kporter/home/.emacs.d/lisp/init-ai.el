@@ -25,9 +25,6 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
   ;; Keep ACP traffic so a session stuck busy after a steer can be diagnosed
   ;; while it is still stuck. acp trims each client's log at 100 MB.
   (setq acp-logging-enabled t)
-  ;; Replay the whole session into the buffer when a shell reloads. Large
-  ;; sessions may take a while to render.
-  (setq agent-shell-session-restore-verbosity 'full)
   ;; Queued prompts as a stack above the prompt, with steer and remove keys.
   (require 'init-agent-queue)
   (my-agent-queue-mode 1)
