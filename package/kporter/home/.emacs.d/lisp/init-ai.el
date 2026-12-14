@@ -28,6 +28,9 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
   ;; Queued prompts as a stack above the prompt, with steer and remove keys.
   (require 'init-agent-queue)
   (my-agent-queue-mode 1)
+  ;; Plan quota after the "Me" label above the live prompt.
+  (require 'init-agent-quota)
+  (my-agent-quota-mode 1)
   ;; Force claude-agent-acp to use the system claude instead of its bundled binary.
   (setq agent-shell-anthropic-claude-environment
         (list (concat "CLAUDE_CODE_EXECUTABLE=" (expand-file-name "~/.local/bin/claude"))))
