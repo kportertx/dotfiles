@@ -788,17 +788,6 @@ Morning-brief tasks have IDs, so every task heading is a heading node."
                         "][" str "]]"))
               :exclusive 'no))))
   (advice-add 'org-roam-complete-everywhere :override #'my-org-roam-complete-everywhere)
-  (defun my-org-roam-overlay-capf ()
-    "Return the roam completion data when a title starts with the typed text.
-The inline overlay shows only a case-sensitive prefix match, and orderless
-would let a common word such as \"the\" match inside some title, which would
-hide the LLM suggestion and show nothing."
-    (when-let* (((memq 'org-roam-complete-everywhere completion-at-point-functions))
-                (data (my-org-roam-complete-everywhere))
-                (typed (buffer-substring-no-properties (nth 0 data) (nth 1 data)))
-                ((>= (length typed) 3))
-                ((seq-some (lambda (title) (string-prefix-p typed title)) (nth 2 data))))
-      data))
   ;; Autosync only sees saves from Emacs; after 5 idle minutes, also index
   ;; notes added or changed outside it (git pull, scripts).  Unchanged files
   ;; are skipped by hash, so this is cheap.

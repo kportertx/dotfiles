@@ -254,6 +254,11 @@
   :after corfu
   :demand t ; `:bind' would otherwise defer `:config' until the first keypress
   :config
+  ;; Corfu now keeps `corfu-auto-prefix' and `corfu-auto-commands' in
+  ;; corfu-auto.el and loads it only when `corfu-auto' is t.  This package
+  ;; reads both inside `ignore-errors', so without them it silently never
+  ;; shows a suggestion.  Loading the file adds no hook while `corfu-auto' is nil.
+  (require 'corfu-auto)
   (corfu-candidate-overlay-mode +1)
   :bind
   ("C-<iso-lefttab>" . corfu-candidate-overlay-complete-at-point))
@@ -538,17 +543,64 @@ keystrokes never wait for it."
   "Redraw the inline suggestion after the model's answer arrives."
   (when (fboundp 'corfu-candidate-overlay--show) (corfu-candidate-overlay--show)))
 
+(defvar my-completion-min-chars 2
+  "Characters to type before names, files, or commands are offered.")
+
+(defun my-completion--source ()
+  "Return capf data for an agent-shell /command or @file, or an org-roam title."
+  (cond
+   ((derived-mode-p 'agent-shell-mode)
+    (or (agent-shell--command-completion-at-point)
+        (agent-shell--file-completion-at-point)))
+   ((and (memq 'org-roam-complete-everywhere completion-at-point-functions)
+         (fboundp 'my-org-roam-complete-everywhere))
+    (my-org-roam-complete-everywhere))))
+
+(defun my-completion--list-data ()
+  "Return (DATA . MATCHES) when `my-completion--source' matches the typed text.
+Matching uses `completion-styles', so with orderless \"Va\" finds
+\"Sri Varun Poluri\".  Returns nil otherwise, which leaves the overlay
+to the model."
+  (when-let* ((data (my-completion--source))
+              ((>= (- (nth 1 data) (nth 0 data)) my-completion-min-chars))
+              (cands (my-completion--matches data)))
+    (cons data cands)))
+
+(defun my-completion--matches (data)
+  "Return the candidates of capf DATA that match the typed text."
+  (pcase-let* ((`(,beg ,end ,table . ,plist) data)
+               (typed (buffer-substring-no-properties beg end))
+               (all (completion-all-completions typed table (plist-get plist :predicate)
+                                                (length typed))))
+    (when (consp all) (setcdr (last all) nil)) ; drop the base-size tail
+    all))
+
+(defun my-completion--show-list (data cands fn args)
+  "Show the only match in CANDS inline, or open the corfu popup for DATA.
+FN and ARGS are the advised overlay function.  A single match that does
+not start with the typed text, such as \"Sri Varun Poluri\" for \"Va\",
+goes to the popup too, because the overlay can only append text."
+  (pcase-let* ((`(,beg ,end ,table . ,plist) data)
+               (typed (buffer-substring-no-properties beg end)))
+    (if (and (= (length cands) 1) (string-prefix-p typed (car cands)))
+        (let ((completion-at-point-functions (list (lambda () data)))
+              (completion-styles '(basic))
+              (corfu-auto-prefix my-completion-min-chars))
+          (apply fn args))
+      (corfu-candidate-overlay--hide)
+      ;; As `corfu-auto--complete-deferred' does it.
+      (let ((completion-extra-properties plist)
+            (completion-in-region-mode-predicate
+             (lambda () (eql (car-safe (my-completion--source)) beg))))
+        (corfu--setup beg end table (plist-get plist :predicate))))))
+
 (defun my-llm--overlay-llm-only (fn &rest args)
   "Around advice: where `my-llm-capf' is active, the inline overlay uses only it.
-In org-roam files a title that starts with the typed text, such as a person's
-name, takes its place.  Other sources stay available in the TAB popup."
+Agent-shell commands and files and org-roam titles take its place when
+they match: one match shows inline, several open the popup."
   (if (memq 'my-llm-capf completion-at-point-functions)
-      (if-let* ((roam (and (fboundp 'my-org-roam-overlay-capf) (my-org-roam-overlay-capf))))
-          ;; `basic' keeps corfu's first candidate a prefix match, which the
-          ;; overlay needs; orderless could rank a mid-title match first.
-          (let ((completion-at-point-functions (list (lambda () roam)))
-                (completion-styles '(basic)))
-            (apply fn args))
+      (if-let* ((hit (my-completion--list-data)))
+          (my-completion--show-list (car hit) (cdr hit) fn args)
         (let ((completion-at-point-functions '(my-llm-capf))) (apply fn args)))
     (apply fn args)))
 
@@ -556,8 +608,8 @@ name, takes its place.  Other sources stay available in the TAB popup."
 
 ;; In org buffers the model runs after org-roam (depth 0) and before ispell
 ;; (depth 10).  It always has a guess, so running first would hide roam titles
-;; such as people's names from the TAB popup.  The ghost text still uses only
-;; the model, through `my-llm--overlay-llm-only'.
+;; such as people's names from the TAB popup.  While typing, roam titles still
+;; come before the model, through `my-llm--overlay-llm-only'.
 (dolist (hook '(text-mode-hook agent-shell-mode-hook))
   (add-hook hook
             (lambda () (add-hook 'completion-at-point-functions #'my-llm-capf
