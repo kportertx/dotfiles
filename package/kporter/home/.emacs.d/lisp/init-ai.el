@@ -211,12 +211,16 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
 
 (use-package agent-ui
   ;; A canvas under each agent-shell session for progress bars, tables, diffs,
-  ;; and questions.  It reaches Emacs through `emacsclient', so the daemon must
-  ;; be running; `server-start' is omitted because it already is.
+  ;; and questions.  Only agent-workspace agents get it (`init-agent-ui-gate'):
+  ;; a standard agent-shell answers in chat.  It reaches Emacs through
+  ;; `emacsclient', so the daemon must be running; `server-start' is omitted
+  ;; because it already is.
   :vc (:url "https://github.com/smyrgeorge/agent-ui" :rev :newest)
   :after agent-shell
   :config
-  (agent-ui-mode 1))
+  (agent-ui-mode 1)
+  (require 'init-agent-ui-gate)
+  (my-agent-ui-gate-mode 1))
 
 (use-package agent-workspace
   ;; A crew of agent-shell agents on one project, each in its own git worktree,
