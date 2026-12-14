@@ -45,3 +45,5 @@ target/
 
 # QA
 my*.yaml
+
+**/.claude/settings.local.json
