@@ -49,6 +49,7 @@
 
   (completion-cycle-threshold 3)           ; TAB cycle if there are only few candidates
   (confirm-kill-processes nil)              ; Stop confirming the killing of processes
+  (read-file-name-completion-ignore-case t) ; Case-insensitive file completion; the Linux default is case-sensitive.
   (create-lockfiles nil)                    ; lock files kill `npm start'
   (cursor-type 'bar)                        ; Line-style cursor similar to other text editors
   (display-line-numbers-width 3)
@@ -98,10 +99,41 @@
   "Set `scroll-margin' to 20% of WIN height.
 Treemacs is left at margin 0: a large margin combined with follow-mode
 pinning window-point near the top makes redisplay walk the view to the
-top of an unselected, scrolled tree."
+top of an unselected, scrolled tree.  Image buffers are left at 0 too: an
+image is one tall line, so a margin makes scrolling to its bottom jump back
+to the top (see the `image-mode' setup below)."
   (with-selected-window win
-    (unless (derived-mode-p 'treemacs-mode)
+    (unless (derived-mode-p 'treemacs-mode 'image-mode)
       (setq-local scroll-margin (max 1 (/ (window-body-height win) 5))))))
+
+;; In `image-mode', plain `scroll-up' only moves a tall image while the margin
+;; is non-zero, and then wraps to the top at the bottom.  Scroll the image with
+;; its own commands instead, with no margin: the wheel through the mwheel
+;; functions, and C-v / Page Down through command remaps.
+(add-hook 'image-mode-hook
+          (lambda ()
+            ;; image-auto-resize nil: no fit-to-window scaling, which Cairo
+            ;; redoes on every redraw (Emacs bug #52120).  Use `s b' to fit
+            ;; an image once on demand.
+            (setq-local scroll-margin 0
+                        image-auto-resize nil
+                        mwheel-scroll-up-function #'image-scroll-up
+                        mwheel-scroll-down-function #'image-scroll-down)))
+(with-eval-after-load 'image-mode
+  (define-key image-mode-map [remap scroll-up-command] #'image-scroll-up)
+  (define-key image-mode-map [remap scroll-down-command] #'image-scroll-down))
+
+;; The default `auto' scaling factor computes to 1.0013 on this display, so every
+;; image is scaled by 0.13% and takes the slow Cairo transform path on each
+;; redraw (Emacs bug #52120).  Exactly 1.0 draws images untransformed.
+(setq image-scaling-factor 1.0)
+
+;; No line-number column in image buffers.  `global-display-line-numbers-mode'
+;; turns the mode on after the major-mode hooks run, so disabling it from
+;; `image-mode-hook' would be undone.  Emacs 30.1 has no exempt-modes list, so
+;; skip the turn-on function for image buffers instead.
+(advice-add 'display-line-numbers--turn-on :before-until
+            (lambda () (derived-mode-p 'image-mode)))
 
 (add-hook 'window-configuration-change-hook
           (lambda () (my-set-window-scroll-margin (selected-window))))
