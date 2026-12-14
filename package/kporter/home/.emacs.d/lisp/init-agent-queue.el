@@ -32,6 +32,21 @@
 (defvar-local my-agent-queue--overlay nil
   "Overlay on the live prompt whose `before-string' is the stack.")
 
+(defvar my-agent-queue-line-map
+  (let ((map (make-sparse-keymap)))
+    ;; The down event is bound so that the default `mouse-drag-region' does not
+    ;; take the press and start a region; the click and drag events that follow
+    ;; are what the commands below handle.
+    (define-key map [down-mouse-1] #'ignore)
+    (define-key map [mouse-1] #'my-agent-queue-mouse-select)
+    (define-key map [drag-mouse-1] #'my-agent-queue-mouse-drag)
+    (define-key map [down-mouse-3] #'my-agent-queue-mouse-menu)
+    (define-key map [mouse-3] #'ignore)
+    map)
+  "Keymap on the stack's prompt lines.
+Text properties, not the buffer's map, carry it because the stack is overlay
+text that point cannot enter.")
+
 (defun my-agent-queue--format (prompts selected width)
   "Return the stack string for PROMPTS, or nil when PROMPTS is empty.
 SELECTED is the zero-based index drawn with `my-agent-queue-selected'.  Each
@@ -50,9 +65,14 @@ line shows a prompt's first line, cut to WIDTH columns."
                                  ""))
                  (line (truncate-string-to-width
                         (format " %d  %s" (1+ idx) first-line) width nil nil t)))
-            (concat (if (= idx selected)
-                        (propertize line 'face 'my-agent-queue-selected)
-                      line)
+            (concat (propertize line
+                                'my-agent-queue-index idx
+                                'keymap my-agent-queue-line-map
+                                'mouse-face 'highlight
+                                'help-echo "drag: reorder, right-click: menu"
+                                'face (if (= idx selected)
+                                          'my-agent-queue-selected
+                                        'default))
                     "\n")))
         (seq-map-indexed (lambda (prompt idx) (cons idx prompt)) prompts)
         "")
@@ -219,6 +239,86 @@ signals, the prompt returns to its old place in the queue."
   (interactive)
   (my-agent-queue--take-selected)
   (my-agent-queue-refresh))
+
+;;; Reordering
+
+(defun my-agent-queue--move (from to)
+  "Move the queued prompt at index FROM to index TO and select it there."
+  (let* ((prompts (my-agent-queue--require-queue))
+         (item (nth from prompts))
+         (rest (append (seq-take prompts from) (seq-drop prompts (1+ from)))))
+    (map-put! agent-shell--state :pending-prompts
+              (append (seq-take rest to) (list item) (seq-drop rest to)))
+    (setq my-agent-queue--selected to)
+    (my-agent-queue-refresh)))
+
+(defun my-agent-queue-move-up ()
+  "Move the selected queued prompt one place toward the front of the queue."
+  (interactive)
+  (my-agent-queue--require-queue)
+  (when (<= my-agent-queue--selected 0)
+    (user-error "Already first in the queue"))
+  (my-agent-queue--move my-agent-queue--selected (1- my-agent-queue--selected)))
+
+(defun my-agent-queue-move-down ()
+  "Move the selected queued prompt one place toward the back of the queue."
+  (interactive)
+  (let ((count (length (my-agent-queue--require-queue))))
+    (when (>= my-agent-queue--selected (1- count))
+      (user-error "Already last in the queue"))
+    (my-agent-queue--move my-agent-queue--selected
+                          (1+ my-agent-queue--selected))))
+
+;;; Mouse
+
+(defun my-agent-queue--posn-index (posn)
+  "Return the queue index of the stack line under POSN, or nil."
+  (let ((object (posn-string posn)))
+    (when (stringp (car object))
+      (get-text-property (cdr object) 'my-agent-queue-index (car object)))))
+
+(defun my-agent-queue--event-buffer (event)
+  "Return the buffer EVENT happened in."
+  (let ((window (posn-window (event-start event))))
+    (if (window-live-p window) (window-buffer window) (current-buffer))))
+
+(defun my-agent-queue-mouse-select (event)
+  "Select the stack line clicked by EVENT."
+  (interactive "e")
+  (with-current-buffer (my-agent-queue--event-buffer event)
+    (when-let* ((idx (my-agent-queue--posn-index (event-start event))))
+      (setq my-agent-queue--selected idx)
+      (my-agent-queue-refresh))))
+
+(defun my-agent-queue-mouse-drag (event)
+  "Move the stack line where drag EVENT started to the line where it ended.
+A drag that starts or ends off the stack changes nothing."
+  (interactive "e")
+  (with-current-buffer (my-agent-queue--event-buffer event)
+    (let ((from (my-agent-queue--posn-index (event-start event)))
+          (to (my-agent-queue--posn-index (event-end event))))
+      (when (and from to)
+        (if (= from to)
+            (my-agent-queue-mouse-select event)
+          (my-agent-queue--move from to))))))
+
+(defun my-agent-queue-mouse-menu (event)
+  "Pop up a menu of actions for the stack line clicked by EVENT."
+  (interactive "e")
+  (with-current-buffer (my-agent-queue--event-buffer event)
+    (when-let* ((idx (my-agent-queue--posn-index (event-start event))))
+      (setq my-agent-queue--selected idx)
+      (my-agent-queue-refresh)
+      (let ((choice (x-popup-menu
+                     event
+                     (list "Queued prompt"
+                           (list ""
+                                 '("Steer" . my-agent-queue-steer)
+                                 '("Delete" . my-agent-queue-remove)
+                                 '("Move up" . my-agent-queue-move-up)
+                                 '("Move down" . my-agent-queue-move-down))))))
+        (when choice
+          (call-interactively (car choice)))))))
 
 ;;; Keys
 
