@@ -2,6 +2,11 @@
 ;;; Commentary:
 ;;; Code:
 
+(defconst my-agent-shell--id-suffix-regexp
+  "\\(?:<[0-9]+>\\| \\[[0-9a-f]\\{8\\}\\]\\)+\\'"
+  "What `my-agent-shell--tag-session' strips from the end of a name: its own
+session-id tag and the uniquify `<N>' disambiguator, in either order.")
+
 ;; Requires: claude (claude.ai/install.sh), claude-agent-acp (npm -g)
 (use-package agent-shell
   :ensure t
@@ -9,7 +14,7 @@
   ("C-c g" . agent-shell-toggle)
   (:map agent-shell-mode-map
    ("RET" . newline)
-   ("C-<return>" . shell-maker-submit))
+   ("C-<return>" . agent-shell-submit))
   :config
   (setq agent-shell-header-style 'text)
   (set-face-attribute 'header-line nil :height 0.85)
@@ -17,6 +22,15 @@
         (agent-shell-anthropic-make-authentication :login t))
   (setq agent-shell-preferred-agent-config 'claude-code)
   (setq agent-shell-thought-process-expand-by-default t)
+  ;; Keep ACP traffic so a session stuck busy after a steer can be diagnosed
+  ;; while it is still stuck. acp trims each client's log at 100 MB.
+  (setq acp-logging-enabled t)
+  ;; Replay the whole session into the buffer when a shell reloads. Large
+  ;; sessions may take a while to render.
+  (setq agent-shell-session-restore-verbosity 'full)
+  ;; Queued prompts as a stack above the prompt, with steer and remove keys.
+  (require 'init-agent-queue)
+  (my-agent-queue-mode 1)
   ;; Force claude-agent-acp to use the system claude instead of its bundled binary.
   (setq agent-shell-anthropic-claude-environment
         (list (concat "CLAUDE_CODE_EXECUTABLE=" (expand-file-name "~/.local/bin/claude"))))
@@ -134,6 +148,13 @@
             (add-hook 'comint-output-filter-functions
                       (lambda (_) (aerospike--link-overlays-schedule))
                       nil t)))
+
+;; Eldoc's embark target lookup finds the "defun" at point, which agent-shell
+;; maps to its transcript blocks and finds by searching text properties back
+;; through the whole buffer.  In a long session that took a third of the CPU
+;; while typing, and the transcript has no documentation to show anyway.
+(add-hook 'agent-shell-mode-hook (lambda () (eldoc-mode -1)))
+
 (use-package agent-shell-attention
   :after agent-shell
   :vc (:url "https://github.com/ultronozm/agent-shell-attention.el")
@@ -188,22 +209,28 @@
   :hook
   (agent-shell-mode . agent-shell-knockknock-mode))
 
-(use-package claude-code-ide
-  :vc (:url "https://github.com/manzaltu/claude-code-ide.el"
-       :rev :newest)
-  :bind
-  ("C-c c" . claude-code-ide-send-prompt)
-  :custom
-  (claude-code-ide-terminal-backend 'eat)
-  (claude-code-ide-use-ide-diff t)
+(use-package agent-ui
+  ;; A canvas under each agent-shell session for progress bars, tables, diffs,
+  ;; and questions.  It reaches Emacs through `emacsclient', so the daemon must
+  ;; be running; `server-start' is omitted because it already is.
+  :vc (:url "https://github.com/smyrgeorge/agent-ui" :rev :newest)
+  :after agent-shell
   :config
-  (setenv "COLOR" "truecolor")
-  (defun init-ai--claude-ide-swap-return ()
-    "Make RET insert newline and C-RET submit in claude-code-ide eat buffers."
-    (when (string-match-p "\\*Claude Code" (buffer-name))
-      (local-set-key (kbd "RET") #'claude-code-ide-insert-newline)
-      (local-set-key (kbd "C-<return>") #'claude-code-ide--terminal-send-return)))
-  (add-hook 'eat-mode-hook #'init-ai--claude-ide-swap-return))
+  (agent-ui-mode 1))
+
+(use-package agent-workspace
+  ;; A crew of agent-shell agents on one project, each in its own git worktree,
+  ;; driven from one app.  Its issues come from Beads (`bd').  Like agent-ui it
+  ;; reaches Emacs through `emacsclient', so `server-start' is omitted here too.
+  :vc (:url "https://github.com/smyrgeorge/agent-workspace" :rev :newest)
+  :after agent-ui
+  :custom
+  ;; ~/projects/core/aerospike is not a git repo: it holds the community,
+  ;; enterprise, and fips checkouts, and the default relative path would look
+  ;; inside each one.  An absolute path gives all three the same roles.
+  (agent-workspace-roles-directory "~/projects/core/aerospike/.agent-workspace/roles")
+  :config
+  (agent-workspace-mode 1))
 
 (use-package eca
   :vc (:url "https://github.com/editor-code-assistant/eca-emacs"
@@ -282,8 +309,9 @@ Reuses `agent-shell-attention''s own tracking rather than re-deriving it."
       (_           (treemacs-as-icon "  "))))
 
   (defun agent-shell--treemacs-base-name (buf)
-    "Buffer name with the uniquify `<N>' disambiguator stripped."
-    (replace-regexp-in-string "<[0-9]+>\\'" "" (buffer-name buf)))
+    "Buffer name with the session-id tag and uniquify `<N>' disambiguator stripped.
+Without this, the tag would put every session of a project in a group of its own."
+    (replace-regexp-in-string my-agent-shell--id-suffix-regexp "" (buffer-name buf)))
 
   (defun agent-shell--treemacs-grouped-items ()
     "Group `(agent-shell--treemacs-buffers)' by common name prefix.
@@ -590,6 +618,215 @@ and are untouched by this."
             (run-with-timer 0 nil #'agent-shell--treemacs-follow-now))))
 
   (add-hook 'buffer-list-update-hook #'agent-shell--treemacs-follow))
+
+;;; --- auto-resume after usage limit ---
+;; When an agent-shell buffer prints "You've hit your 5-hour limit · resets
+;; 11:20pm (America/Los_Angeles)", send a resume prompt shortly after the reset
+;; time.  Cancel a pending resume with `my-agent-shell-cancel-resume'.
+;; ponytail: only the "5-hour" message with a time of day is recognised (not
+;; weekly limits, which name a date), and the reset must fall within 6 hours so
+;; an old message replayed from a restored session is ignored.
+(defvar my-agent-shell-resume-prompt "Continue where you left off."
+  "Prompt sent once a usage limit has reset.")
+
+(defvar my-agent-shell-resume-delay 60
+  "Seconds after the reset time before the resume prompt is sent.")
+
+(defconst my-agent-shell--limit-re
+  "hit your 5.hour limit[^\n]*?resets \\([0-9]\\{1,2\\}\\)\\(?::\\([0-9]\\{2\\}\\)\\)? ?\\([ap]m\\) ?(\\([^)]+\\))"
+  "Match the usage-limit notice.  Groups: hour, minute, am/pm, time zone.")
+
+(defvar-local my-agent-shell--limit-scan-pos nil
+  "Marker at the end of the last usage-limit notice seen, so it is never
+matched twice.  A marker, not a number: agent-shell rewrites and trims its
+buffer, which leaves a saved integer position pointing past the end.")
+
+(defvar-local my-agent-shell--resume-timer nil
+  "Pending resume timer for this shell buffer, if any.")
+
+(defun my-agent-shell--limit-reset-time (hour minute ampm zone)
+  "Return the next time HOUR:MINUTE AMPM occurs in ZONE."
+  (let* ((h (+ (% hour 12) (if (string= (downcase ampm) "pm") 12 0)))
+         (now (decode-time nil zone))
+         (day (decoded-time-day now))
+         (mon (decoded-time-month now))
+         (year (decoded-time-year now))
+         (target (encode-time (list 0 minute h day mon year nil -1 zone))))
+    ;; encode-time normalizes day overflow, which keeps this correct across DST.
+    (if (time-less-p target nil)
+        (encode-time (list 0 minute h (1+ day) mon year nil -1 zone))
+      target)))
+
+(defvar-local my-agent-shell-auto-resume nil
+  "Non-nil if this agent-shell buffer resumes itself after a usage limit.
+Off by default; toggle it from the agent-shell header.")
+
+(defvar my-agent-shell--toggle-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [header-line down-mouse-1] #'ignore)
+    (define-key map [header-line mouse-1] #'my-agent-shell-toggle-auto-resume)
+    map)
+  "Click handler for the auto-resume toggle in the agent-shell header.")
+
+(defun my-agent-shell-toggle-auto-resume (&optional event)
+  "Toggle auto-resume in the agent-shell buffer, or the one clicked via EVENT."
+  (interactive (list last-input-event))
+  (with-current-buffer (if (mouse-event-p event)
+                           (window-buffer (posn-window (event-start event)))
+                         (current-buffer))
+    (setq my-agent-shell-auto-resume (not my-agent-shell-auto-resume))
+    (when (and (not my-agent-shell-auto-resume) my-agent-shell--resume-timer)
+      (cancel-timer my-agent-shell--resume-timer)
+      (setq my-agent-shell--resume-timer nil))
+    (agent-shell--update-header-and-mode-line)
+    (message "%s: auto-resume %s" (buffer-name)
+             (if my-agent-shell-auto-resume "on" "off"))))
+
+(defun my-agent-shell--add-resume-toggle (header)
+  "Insert the auto-resume toggle before the project name in text HEADER."
+  (let ((pos (and (stringp header)
+                  (text-property-any 0 (length header) 'font-lock-face
+                                     'agent-shell-session-directory header))))
+    (if (not pos)
+        header
+      (let ((face (if my-agent-shell-auto-resume 'success 'shadow)))
+        (concat (substring header 0 pos)
+                (propertize (if my-agent-shell-auto-resume
+                                "resume: auto" "resume: never")
+                            'face face 'font-lock-face face
+                            'mouse-face 'mode-line-highlight
+                            'help-echo "Resume after a usage limit resets (mouse-1 toggles)"
+                            'local-map my-agent-shell--toggle-map)
+                " ➤ "
+                (substring header pos))))))
+
+;; The cached wrapper, not the uncached renderer: the toggle state isn't part of
+;; the header model, so the render cache would otherwise keep the old text.
+;; ponytail: text header style only; the graphical header is left unchanged.
+(advice-add 'agent-shell--render-header-model :filter-return
+            #'my-agent-shell--add-resume-toggle)
+
+(defun my-agent-shell-cancel-resume ()
+  "Cancel the pending auto-resume in the current agent-shell buffer."
+  (interactive)
+  (if (not my-agent-shell--resume-timer)
+      (message "No auto-resume pending")
+    (cancel-timer my-agent-shell--resume-timer)
+    (setq my-agent-shell--resume-timer nil)
+    (message "Auto-resume cancelled")))
+
+(defun my-agent-shell--resume (buf &optional tries)
+  "Send the resume prompt to agent-shell buffer BUF.
+If BUF is busy, retry every 30 seconds, up to 20 times.  Report failures in the
+echo area instead of letting the timer swallow them."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq my-agent-shell--resume-timer nil)
+      (cond
+       ((not my-agent-shell-auto-resume)
+        (message "%s: resume skipped, auto-resume is off" (buffer-name)))
+       ((shell-maker-busy)
+        (if (>= (or tries 0) 20)
+            (message "%s: resume gave up, shell stayed busy" (buffer-name))
+          (setq my-agent-shell--resume-timer
+                (run-with-timer 30 nil #'my-agent-shell--resume buf (1+ (or tries 0))))))
+       (t
+        (condition-case err
+            (progn
+              (agent-shell-insert :text my-agent-shell-resume-prompt
+                                  :submit t :no-focus t :shell-buffer buf)
+              (message "%s: resumed" (buffer-name)))
+          (error (message "%s: resume failed: %s" (buffer-name)
+                          (error-message-string err)))))))))
+
+(defun my-agent-shell--limit-scan (_output)
+  "Schedule a resume if recent output says the 5-hour limit was hit.
+When the window holds several notices, the newest one wins."
+  (save-excursion
+    (goto-char (max (point-min)
+                    (if (markerp my-agent-shell--limit-scan-pos)
+                        (marker-position my-agent-shell--limit-scan-pos)
+                      0)
+                    (- (point-max) 2000)))
+    (let ((case-fold-search t) hit)
+      (while (re-search-forward my-agent-shell--limit-re nil t)
+        (setq hit (list (match-string 1) (match-string 2)
+                        (match-string 3) (match-string 4)))
+        (set-marker (if (markerp my-agent-shell--limit-scan-pos)
+                        my-agent-shell--limit-scan-pos
+                      (setq my-agent-shell--limit-scan-pos (make-marker)))
+                    (point)))
+      (when (and hit my-agent-shell-auto-resume)
+        (let* ((reset (my-agent-shell--limit-reset-time
+                       (string-to-number (nth 0 hit))
+                       (if (nth 1 hit) (string-to-number (nth 1 hit)) 0)
+                       (nth 2 hit) (nth 3 hit)))
+               (fire (time-add reset my-agent-shell-resume-delay))
+               (wait (float-time (time-subtract fire nil))))
+          (when (< 0 wait (* 6 3600))
+            (when my-agent-shell--resume-timer
+              (cancel-timer my-agent-shell--resume-timer))
+            ;; Relative seconds, not FIRE: `run-at-time' reads a (TICKS . HZ)
+            ;; pair as an old-style (HIGH . LOW) and lands in the year 2083.
+            (setq my-agent-shell--resume-timer
+                  (run-at-time wait nil #'my-agent-shell--resume (current-buffer)))
+            (message "%s: usage limit hit, resuming at %s (M-x my-agent-shell-cancel-resume to stop)"
+                     (buffer-name) (format-time-string "%H:%M:%S" fire))))))))
+
+;; A real limit notice arrives as an out-of-turn `agent-message-chunk' that
+;; agent-shell inserts through its own UI code, so `comint-output-filter-functions'
+;; never sees it.  Listen for the event instead.  The event fires before the
+;; chunk is inserted, so scan shortly after, debounced across streamed chunks.
+(defvar-local my-agent-shell--scan-timer nil
+  "Pending debounced scan for this shell buffer, if any.")
+
+(defvar-local my-agent-shell--subscribed nil
+  "Non-nil once this shell buffer has its agent-shell event subscriptions.")
+
+(defun my-agent-shell--schedule-scan (buf)
+  "Scan BUF for a usage-limit notice shortly after output stops."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when my-agent-shell--scan-timer
+        (cancel-timer my-agent-shell--scan-timer))
+      (setq my-agent-shell--scan-timer
+            (run-with-timer 0.5 nil
+                            (lambda ()
+                              (when (buffer-live-p buf)
+                                (with-current-buffer buf
+                                  (setq my-agent-shell--scan-timer nil)
+                                  (my-agent-shell--limit-scan nil)))))))))
+
+(defun my-agent-shell--tag-session (buf)
+  "End BUF's name with the first 8 characters of its session id.
+The id is not known when agent-shell names the buffer, so this runs when the
+session starts.  A name that already has a tag is retagged, not extended."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (when-let* ((id (agent-shell-session-id :shell-buffer buf))
+                  ((>= (length id) 8))
+                  (base (replace-regexp-in-string my-agent-shell--id-suffix-regexp ""
+                                                  (buffer-name)))
+                  (tagged (format "%s [%s]" base (substring id 0 8)))
+                  ((not (equal tagged (buffer-name)))))
+        (rename-buffer tagged t)))))
+
+(defun my-agent-shell--subscribe ()
+  "Watch the current agent-shell buffer for usage-limit notices and name it by session."
+  (unless my-agent-shell--subscribed
+    (let ((buf (current-buffer)))
+      (dolist (event '(agent-message-chunk turn-complete error))
+        (agent-shell-subscribe-to
+         :shell-buffer buf :event event
+         :on-event (lambda (_event) (my-agent-shell--schedule-scan buf))))
+      (dolist (event '(init-session init-finished))
+        (agent-shell-subscribe-to
+         :shell-buffer buf :event event
+         :on-event (lambda (_event) (my-agent-shell--tag-session buf))))
+      (setq my-agent-shell--subscribed t))))
+
+(add-hook 'agent-shell-mode-hook #'my-agent-shell--subscribe)
+;;; --- end auto-resume ---
 
 (provide 'init-ai)
 ;;; init-ai.el ends here
