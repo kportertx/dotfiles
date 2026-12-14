@@ -118,7 +118,6 @@
     ("C-x 4 b" . consult-buffer-other-window) ;; orig. switch-to-buffer-other-window
     ("C-x 5 b" . consult-buffer-other-frame)  ;; orig. switch-to-buffer-other-frame
     ("C-x r b" . consult-bookmark)            ;; orig. bookmark-jump
-    ("C-x p b" . consult-project-buffer)      ;; orig. project-switch-to-buffer
     ;; Custom M-# bindings for fast register access
     ("M-#" . consult-register-load)
     ("M-'" . consult-register-store)          ;; orig. abbrev-prefix-mark (unrelated)
@@ -220,7 +219,9 @@
   (global-corfu-mode)
   ;; Optional customizations
   :custom
-  (corfu-auto t)                 ; Enable auto completion
+  (corfu-auto nil)               ; Popup on TAB; `corfu-candidate-overlay' needs this nil
+  (corfu-quit-no-match t)        ; Close the popup at once on "No match"; the default
+                                 ; `separator' keeps it open once the input has a space
   (corfu-cycle t)                ; Enable cycling for `corfu-next/previous'
   (corfu-preselect 'valid)       ; Preselect the prompt
   ;; (corfu-separator ?\s)          ; Orderless field separator
@@ -244,6 +245,323 @@
     ([tab] . corfu-next)
     ("S-TAB" . corfu-previous)
     ([backtab] . corfu-previous)))
+
+(use-package corfu-candidate-overlay
+  ;; Shows the first completion candidate inline as you type.  The mode
+  ;; does nothing while `corfu-auto' is non-nil.  TAB opens the popup
+  ;; through `tab-always-indent'.
+  :ensure t
+  :after corfu
+  :demand t ; `:bind' would otherwise defer `:config' until the first keypress
+  :config
+  (corfu-candidate-overlay-mode +1)
+  :bind
+  ("C-<iso-lefttab>" . corfu-candidate-overlay-complete-at-point))
+
+(defun my-overlay-suggestion-at-point-p ()
+  "Return non-nil when the inline suggestion is showing at point.
+Key lookup runs before the package's pre-command hook blanks the overlay,
+so this sees what the user saw when pressing the key."
+  (let ((o (bound-and-true-p corfu-candidate-overlay--overlay)))
+    (and (overlayp o)
+         (eq (overlay-buffer o) (current-buffer))
+         (eq (overlay-get o 'window) (selected-window))
+         (= (overlay-start o) (point))
+         (let ((s (overlay-get o 'after-string))) (and (stringp s) (> (length s) 0)))
+         (not (and (frame-live-p corfu--frame) (frame-visible-p corfu--frame))))))
+
+(defvar my-overlay-tab-map
+  (let ((map (make-sparse-keymap))
+        (accept `(menu-item "" corfu-candidate-overlay-complete-at-point
+                            :filter ,(lambda (cmd) (and (my-overlay-suggestion-at-point-p) cmd)))))
+    (define-key map (kbd "TAB") accept)
+    (define-key map [tab] accept)
+    map)
+  "TAB accepts the inline suggestion when one shows; otherwise the filter
+returns nil and the mode's own TAB runs (org demote, agent-shell next item,
+indent).  A minor-mode map outranks those major-mode maps, and corfu's popup
+map outranks this one through `minor-mode-overriding-map-alist'.")
+
+(define-minor-mode my-overlay-tab-mode
+  "Accept the inline completion suggestion with TAB."
+  :global t :keymap my-overlay-tab-map)
+(my-overlay-tab-mode 1)
+
+(defvar my-llm-url "http://127.0.0.1:8080/completion"
+  "Endpoint of a local llama-server running a base model such as Qwen2.5-0.5B.")
+
+(defvar my-llm-delay 0.12
+  "Idle seconds to wait after the last keypress before asking the model.")
+
+(defvar my-llm-words 3
+  "Most words one suggestion may contain.  1 completes only the word being typed.")
+
+(defvar my-llm-sync-commands
+  '(completion-at-point indent-for-tab-command corfu-candidate-overlay-complete-at-point)
+  "Commands that wait for the model.  Every other call is answered from the cache.")
+
+(defvar-local my-llm--cache nil
+  "The last answer as (START CTX WORD), reused while the typed prefix still fits WORD.")
+(defvar my-llm--timer nil)
+(defvar my-llm--proc nil)
+
+(defvar my-llm-preludes
+  '((agent-shell-mode . "Below is a message that a software engineer types to an AI coding assistant running in Emacs. The assistant reads and edits code, runs commands, and explains errors. The engineer writes short, direct requests in plain English.\n\n")
+    (org-mode . "Below are work notes that a software engineer keeps in Emacs org-mode. They cover the Aerospike database server, Jira tickets, pull requests, code review, and daily planning.\n\n")
+    (text-mode . "Below is text written by a software engineer.\n\n"))
+  "Alist of (MODE . TEXT).  The first MODE the buffer derives from supplies the
+text placed before what you typed.  A base model reads it as the start of a
+document, so write it as a description of that document, not as an instruction.")
+
+(defun my-llm-prelude ()
+  "Return the prelude for the current buffer, or an empty string."
+  (or (cdr (seq-find (lambda (e) (derived-mode-p (car e))) my-llm-preludes)) ""))
+
+(defvar my-llm-history-chars 800
+  "Characters of earlier agent-shell messages sent ahead of the one being typed.")
+
+(defun my-llm--history ()
+  "Return the engineer's recent agent-shell messages as a prompt block, or nil.
+Reads `comint-input-ring' and keeps at most `my-llm-history-chars' characters,
+newest messages first, then lists them oldest first."
+  (when (and (derived-mode-p 'agent-shell-mode)
+             (ring-p comint-input-ring) (> (ring-length comint-input-ring) 0))
+    (let ((left my-llm-history-chars) out)
+      (catch 'done
+        (dolist (m (ring-elements comint-input-ring)) ; newest first
+          (let ((s (replace-regexp-in-string
+                    "[ \t\n]+" " " (string-trim (substring-no-properties m)))))
+            (when (and (not (string-empty-p s)) (> left 0))
+              (push (substring s 0 (min (length s) left)) out)
+              (setq left (- left (length s)))
+              (when (<= left 0) (throw 'done nil))))))
+      (when out
+        (concat "Earlier messages from the same engineer, oldest first:\n"
+                (mapconcat (lambda (s) (concat "- " s)) out "\n")
+                "\n\nNext message:\n")))))
+
+(defun my-llm--tail (n)
+  "Return GBNF that allows up to N more words, each after a space."
+  (if (<= n 0) "" (format "(\" \" [a-zA-Z']+ %s)?" (my-llm--tail (1- n)))))
+
+(defvar my-llm-candidates 4
+  "Samples requested per suggestion.  llama-server allows at most its slot count
+\(`-np', default 4), so ask for 5 only after starting it with `-np 5'.")
+
+(defun my-llm--body (ctx sep prefix)
+  "Return the JSON request for up to `my-llm-words' words, the first starting with PREFIX.
+Several samples are drawn and ranked later; one sample is taken greedily."
+  (let ((grammar (format "root ::= \"%s%s\" [a-zA-Z']%s %s [^a-zA-Z']"
+                         (if (equal sep "\n") "\\n" sep) prefix
+                         ;; With nothing typed yet the model must still produce a word.
+                         (if (string-empty-p prefix) "+" "*")
+                         (my-llm--tail (1- my-llm-words)))))
+    (decode-coding-string
+     (json-serialize `(:prompt ,ctx :n_predict ,(max 12 (* 8 my-llm-words))
+                       :temperature ,(if (> my-llm-candidates 1) 1.0 0)
+                       :n_cmpl ,my-llm-candidates :n_probs 1
+                       :cache_prompt t :grammar ,grammar))
+     'utf-8)))
+
+(defun my-llm--words (response sep prefix)
+  "Return the distinct phrases in the parsed RESPONSE, most likely first.
+RESPONSE is one result, or a vector of results when several were sampled.
+Each phrase is ranked by the sum of its token log probabilities."
+  (let (scored)
+    (dolist (r (cond ((vectorp response) (append response nil)) (response (list response))))
+      (let ((content (alist-get 'content r)))
+        (when (and (stringp content) (string-prefix-p (concat sep prefix) content))
+          (let ((w (replace-regexp-in-string "[^A-Za-z']\\'" "" (substring content (length sep))))
+                (lp (apply #'+ (mapcar (lambda (p) (alist-get 'logprob p 0))
+                                       (append (alist-get 'completion_probabilities r) nil)))))
+            (unless (assoc w scored) (push (cons w lp) scored))))))
+    (mapcar #'car (sort scored (lambda (a b) (> (cdr a) (cdr b)))))))
+
+(defun my-llm--store (buf start ctx words)
+  "Remember the ranked WORDS for BUF and return them."
+  (when words (with-current-buffer buf (setq my-llm--cache (list start ctx words))))
+  words)
+
+(defun my-llm--context (start floor)
+  "Return (CTX SEP LENGTH) for a word beginning at START.
+CTX is the model prompt, SEP the separator the model must generate, and
+LENGTH the number of typed characters before START that CTX contains."
+  (let* ((before (buffer-substring-no-properties (max floor (- start 800)) start))
+         (text (string-trim-right before))
+         (ws (substring before (length text))))
+    (list (concat (my-llm-prelude) (my-llm--history) text)
+          ;; The model generates the separator itself, so the prompt must not end in it.
+          (cond ((string-search "\n" ws) "\n") ((string-empty-p ws) "") (t " "))
+          (length text))))
+
+(defun my-llm--floor ()
+  "Return the earliest position whose text may be sent to the model.
+In comint buffers such as `agent-shell' that is the end of the prompt, so the
+transcript above it is left out."
+  (or (and (derived-mode-p 'comint-mode) comint-last-prompt
+           (marker-position (cdr comint-last-prompt)))
+      (point-min)))
+
+(defun my-llm--cached-span (floor &optional empty-ok)
+  "Return (START . PHRASES) for the cached phrases that still fit what was typed.
+PHRASES keep their ranking.  The typed text since START may already span
+several words.  With EMPTY-OK the typed text may be empty, as right after a space."
+  (pcase my-llm--cache
+    (`(,s ,ctx ,ws)
+     (and (if empty-ok (<= s (point)) (< s (point)))
+          (>= s floor)
+          (let* ((typed (buffer-substring-no-properties s (point)))
+                 (fit (and (not (string-search "\n" typed))
+                           (seq-filter (lambda (w) (string-prefix-p typed w)) ws))))
+            (and fit
+                 (equal (car (my-llm--context s floor)) ctx)
+                 (cons s fit)))))))
+
+(defun my-llm--fetch-sync (ctx sep prefix)
+  "Ask the server and wait.  Used only for explicit completion commands."
+  (with-temp-buffer
+    (insert (my-llm--body ctx sep prefix))
+    (let ((coding-system-for-write 'utf-8-unix)
+          (coding-system-for-read 'utf-8-unix))
+      (call-process-region (point-min) (point-max) "curl" t t nil
+                           "-s" "-m" "1" "--data-binary" "@-" my-llm-url))
+    (goto-char (point-min))
+    (my-llm--words (ignore-errors (json-parse-buffer :object-type 'alist)) sep prefix)))
+
+(defun my-llm--fetch-async (buf start end ctx sep prefix)
+  "Ask the server without blocking, then refresh the overlay when it answers."
+  (when (process-live-p my-llm--proc) (delete-process my-llm--proc))
+  (when (and (buffer-live-p buf) (eq buf (window-buffer (selected-window)))
+             (with-current-buffer buf
+               (and (= (point) end)
+                    (equal (buffer-substring-no-properties start end) prefix))))
+    (let ((proc (make-process
+                 :name "my-llm" :noquery t :connection-type 'pipe :coding 'utf-8-unix
+                 :buffer (generate-new-buffer " *my-llm*" t)
+                 :command (list "curl" "-s" "-m" "2" "--data-binary" "@-" my-llm-url)
+                 :sentinel
+                 (lambda (p _)
+                   (unless (process-live-p p)
+                     (unwind-protect
+                         (when-let* ((out (process-buffer p))
+                                     ((buffer-live-p out))
+                                     (words (with-current-buffer out
+                                              (goto-char (point-min))
+                                              (my-llm--words (ignore-errors
+                                                               (json-parse-buffer :object-type 'alist))
+                                                             sep prefix)))
+                                     ((buffer-live-p buf)))
+                           (with-current-buffer buf
+                             (my-llm--store buf start ctx words)
+                             (when (and (= (point) end) (eq buf (window-buffer (selected-window))))
+                               (ignore-errors (my-llm--refresh)))))
+                       (when (buffer-live-p (process-buffer p))
+                         (kill-buffer (process-buffer p)))))))))
+      (setq my-llm--proc proc)
+      (process-send-string proc (my-llm--body ctx sep prefix))
+      (process-send-eof proc))))
+
+(defun my-llm--schedule (&rest args)
+  "Debounce: ask the model once typing has paused for `my-llm-delay'."
+  (when my-llm--timer (cancel-timer my-llm--timer))
+  (setq my-llm--timer (apply #'run-with-idle-timer my-llm-delay nil #'my-llm--fetch-async args)))
+
+(defun my-llm--request (floor)
+  "Return (START . PREFIX) for the text to complete at point, or nil.
+A space typed after a word asks for the next word.  Inside a word, the first
+word of a line needs `corfu-auto-prefix' letters and later words need one."
+  (unless (looking-at-p "[A-Za-z']")
+    (let* ((end (point))
+           (wstart (save-excursion (skip-chars-backward "A-Za-z'") (point)))
+           (prefix (buffer-substring-no-properties wstart end)))
+      (cond
+       ((string-empty-p prefix)
+        (let ((before-space (and (> end (1+ floor)) (char-before (1- end)))))
+          (and (eq (char-before) ?\s) before-space
+               (or (<= ?a before-space ?z) (<= ?A before-space ?Z))
+               (cons end ""))))
+       ;; Leave "@file" and "/command" to agent-shell's own completion.
+       ((memq (char-before wstart) '(?@ ?/)) nil)
+       ((>= (length prefix)
+            (if (string-match-p "[A-Za-z]" (buffer-substring-no-properties
+                                            (max floor (line-beginning-position)) wstart))
+                1
+              (if (boundp 'corfu-auto-prefix) corfu-auto-prefix 3)))
+        (cons wstart prefix))))))
+
+(defun my-llm-capf ()
+  "Complete the word at point with the local llama-server.
+A GBNF grammar makes the model's first word start with the typed
+letters, so a partial word like \"bre\" yields \"bread\" rather than
+the model's own guess at what follows.  While typing, the answer comes
+from a cache and the model runs asynchronously after a pause, so
+keystrokes never wait for it."
+  (let* ((end (point))
+         (floor (my-llm--floor))
+         (req (my-llm--request floor)))
+    (when req
+      (let* ((start (car req))
+             (prefix (cdr req))
+             (c (my-llm--context start floor))
+             (ctx (nth 0 c))
+             (sep (nth 1 c))
+             ;; A word equal to the typed text is a valid answer ("already
+             ;; complete"); treating it as a miss would re-ask the model forever.
+             (hit (my-llm--cached-span floor t))
+             (from (if hit (car hit) start))
+             (words (cond (hit (cdr hit))
+                          ((< (nth 2 c) 3) nil)
+                          ((memq this-command my-llm-sync-commands)
+                           (my-llm--store (current-buffer) start ctx
+                                          (my-llm--fetch-sync ctx sep prefix)))
+                          (t (my-llm--schedule (current-buffer) start end ctx sep prefix)
+                             nil)))
+             (words (seq-filter (lambda (w) (> (length w) (- end from))) words)))
+        (when words
+          ;; The completion region reaches back over earlier text on the line.
+          ;; `corfu-candidate-overlay' ignores an empty region and one shorter
+          ;; than `corfu-auto-prefix', so after a space or one letter it would
+          ;; show nothing.  Prepending that text to each candidate keeps it valid.
+          (let* ((region-start (max floor (line-beginning-position) (- from 8)))
+                 (pre (buffer-substring-no-properties region-start from))
+                 (cands (mapcar (lambda (w) (concat pre w)) words)))
+            (list region-start end
+                  ;; Keep the model's ranking instead of corfu's alphabetical sort.
+                  (lambda (str pred action)
+                    (if (eq action 'metadata)
+                        '(metadata (display-sort-function . identity)
+                                   (cycle-sort-function . identity))
+                      (complete-with-action action cands str pred)))
+                  :exclusive 'no)))))))
+
+(defun my-llm--refresh ()
+  "Redraw the inline suggestion after the model's answer arrives."
+  (when (fboundp 'corfu-candidate-overlay--show) (corfu-candidate-overlay--show)))
+
+(defun my-llm--overlay-llm-only (fn &rest args)
+  "Around advice: where `my-llm-capf' is active, the inline overlay uses only it.
+In org-roam files a title that starts with the typed text, such as a person's
+name, takes its place.  Other sources stay available in the TAB popup."
+  (if (memq 'my-llm-capf completion-at-point-functions)
+      (if-let* ((roam (and (fboundp 'my-org-roam-overlay-capf) (my-org-roam-overlay-capf))))
+          ;; `basic' keeps corfu's first candidate a prefix match, which the
+          ;; overlay needs; orderless could rank a mid-title match first.
+          (let ((completion-at-point-functions (list (lambda () roam)))
+                (completion-styles '(basic)))
+            (apply fn args))
+        (let ((completion-at-point-functions '(my-llm-capf))) (apply fn args)))
+    (apply fn args)))
+
+(advice-add 'corfu-candidate-overlay--show :around #'my-llm--overlay-llm-only)
+
+;; In org buffers the model runs after org-roam (depth 0) and before ispell
+;; (depth 10).  It always has a guess, so running first would hide roam titles
+;; such as people's names from the TAB popup.  The ghost text still uses only
+;; the model, through `my-llm--overlay-llm-only'.
+(dolist (hook '(text-mode-hook agent-shell-mode-hook))
+  (add-hook hook
+            (lambda () (add-hook 'completion-at-point-functions #'my-llm-capf
+                                 (if (derived-mode-p 'org-mode) 5 -90) t))))
 
 (use-package dirvish ; dired replacement
   :ensure t
@@ -373,6 +691,11 @@ targets."
   ;; Enlarge the selected window to the golden ratio; others shrink.
   :ensure t
   :demand t
+  :custom
+  ;; Emacs's floor for every window, so golden-ratio and balance-windows
+  ;; never shrink one below 40 columns or 8 lines.
+  (window-min-width 40)
+  (window-min-height 8)
   :config
   ;; Resize on winum jumps too, not just C-x o.
   (dolist (n (number-sequence 0 9))
@@ -515,7 +838,10 @@ targets."
   ("C-x p" . project-prefix-map)
   :bind
   (:map project-prefix-map
-   ("g" . consult-ripgrep)))
+   ("g" . consult-ripgrep)
+   ;; Bound here, not in the consult block: `:bind-keymap' above turns "C-x p"
+   ;; into an autoload stub, so a "C-x p b" binding fails on a reload.
+   ("b" . consult-project-buffer)))
 
 (use-package rainbow-delimiters
   ;; Rainbow-delimiters is a "rainbow parentheses"-like mode which highlights
@@ -1069,6 +1395,7 @@ Marquees the label text if it would overflow the panel width."
   (winum-mode)
   :custom
   (winum-auto-setup-mode-line nil)
+  (winum-scope 'frame-local) ; Number from 1 in each frame, as `ace-window' does
   :bind
   ("M-0" . winum-select-window-0-or-10)
   ("M-1" . winum-select-window-1)
@@ -1087,11 +1414,51 @@ Marquees the label text if it would overflow the panel width."
   ("C-x o" . ace-window)
   :custom
   (aw-scope 'frame)
-  (aw-keys '(?a ?s ?d ?f ?g ?h ?j ?k ?l))
+  (aw-keys '(?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9)) ; Same digits as winum's M-<n>
   :config
   ;; Resize on ace-window jumps too, as with winum.
   (with-eval-after-load 'golden-ratio
     (add-to-list 'golden-ratio-extra-commands 'ace-window)))
+
+;; "Other window" commands (C-x 4 f, C-x 4 b, dired-other-window, ...) reach
+;; `display-buffer' as a request that must not use the selected window, which
+;; shows up as (inhibit-same-window . t) in the action alist.  Answer that with
+;; an ace-window prompt instead of letting Emacs pick the window.
+;; The entry is appended so it is only the fallback: Emacs uses just the first
+;; matching `display-buffer-alist' entry, and an earlier catch-all would shadow
+;; the Embark and popper entries.
+(defun my-aw-select-by-winum (prompt)
+  "Pick a window with `aw-select', labelling each window with its winum number.
+ace-window labels candidates 1, 2, 3... in its own order, so after skipping a
+window its labels no longer match M-<n>.  Every window is offered, the selected
+one included, so its number works too.  Falls back to the plain labels when a
+window has no single-digit number."
+  (let* ((aw-ignore-current nil)
+         (keys (mapcar (lambda (w) (let ((n (winum-get-number w)))
+                                     (and n (<= 1 n 9) (+ ?0 n))))
+                       (aw-window-list))))
+    (if (memq nil keys)
+        (aw-select prompt)
+      (let ((aw-keys keys)) (aw-select prompt)))))
+
+(defun my-display-buffer-ace-window (buffer alist)
+  "Show BUFFER in a window chosen with `ace-window', for other-window requests.
+Return nil, so `display-buffer' carries on with its usual choice, when the
+request does not exclude the selected window, when BUFFER is already visible in
+another window, or when there is no other window.  With exactly one other
+window there is nothing to choose, so use it."
+  (let ((shown (get-buffer-window buffer 'visible)))
+    (when (and (alist-get 'inhibit-same-window alist)
+               (or (null shown) (eq shown (selected-window))))
+      (require 'ace-window)
+      (let* ((candidates (let ((aw-ignore-current t)) (aw-window-list)))
+             (window (cond ((null candidates) nil)
+                           ((null (cdr candidates)) (car candidates))
+                           (t (my-aw-select-by-winum "Open in")))))
+        (and (window-live-p window)
+             (window--display-buffer buffer window 'reuse alist))))))
+
+(add-to-list 'display-buffer-alist '("." my-display-buffer-ace-window) t)
 
 (winner-mode 1)
 
@@ -1227,8 +1594,19 @@ Marquees the label text if it would overflow the panel width."
       (define-key-after menu [prog-ctx-format] '(menu-item "Format Buffer" apheleia-format-buffer)))
     menu)
 
+  (defun my/context-menu-file (menu _click)
+    "Add a copy-full-path entry to MENU when the buffer visits a file."
+    (when (buffer-file-name (or (buffer-base-buffer) (current-buffer)))
+      (define-key-after menu [file-ctx-sep]  '(menu-item "--"))
+      (define-key-after menu [file-ctx-path] '(menu-item "Copy Full Path" my-full-path-to-file)))
+    menu)
+
   (add-to-list 'context-menu-functions #'my/context-menu-eglot)
-  (add-to-list 'context-menu-functions #'my/context-menu-prog))
+  (add-to-list 'context-menu-functions #'my/context-menu-prog)
+  ;; Appended, so the entry comes after the built-in and major-mode items.
+  ;; `remq' first because `add-to-list' keeps an existing entry where it is.
+  (setq context-menu-functions (remq #'my/context-menu-file context-menu-functions))
+  (add-to-list 'context-menu-functions #'my/context-menu-file t))
 
 (provide 'init-ui)
 ;;; init-ui.el ends here
