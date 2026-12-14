@@ -37,7 +37,7 @@
 SELECTED is the zero-based index drawn with `my-agent-queue-selected'.  Each
 line shows a prompt's first line, cut to WIDTH columns."
   (when prompts
-    (let ((rule (propertize (concat (make-string (max 1 width) ?-) "\n")
+    (let ((rule (propertize (concat (make-string (max 1 width) ?\u2500) "\n")
                             'face 'shadow)))
       (concat
        rule
