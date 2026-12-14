@@ -110,10 +110,30 @@ heading at the enclosing heading's level, or is cleared if there is none."
           (set-marker pt nil)))
       (org-meta-return)))))
 
+(defun my-org-roam-title-before-point-p ()
+  "Non-nil when the word ending at point, 3 letters or more, starts a word of
+an org-roam file title.  Orderless would match it anywhere in a title, so
+short words like \"to\" would always complete."
+  (when-let* (((fboundp 'my-org-roam-file-titles))
+              ((and (char-before) (eq (char-syntax (char-before)) ?w)))
+              (word (current-word t t))
+              ((>= (length word) 3)))
+    (let ((re (concat "\\b" (regexp-quote word)))
+          (case-fold-search t))
+      (seq-some (lambda (title) (string-match-p re title))
+                (my-org-roam-file-titles)))))
+
 (defun my-org-demote-dwim ()
-  "Demote the list item or heading at point, else `org-cycle' (e.g. blocks)."
+  "Complete an org-roam title before point, else demote the list item or
+heading at point, else `org-cycle' (e.g. blocks)."
   (interactive)
-  (cond ((org-at-item-p) (org-indent-item-tree))
+  ;; `corfu-auto' is off, so TAB is the only way to reach roam titles, and on
+  ;; items and headings it would otherwise demote.
+  ;; Corfu inserts a sole match without showing the popup, so "Sri Var" would
+  ;; turn into a link at once.  `show' keeps the popup open for one candidate.
+  (cond ((my-org-roam-title-before-point-p)
+         (let ((corfu-on-exact-match 'show)) (completion-at-point)))
+        ((org-at-item-p) (org-indent-item-tree))
         ((org-at-heading-p) (org-do-demote))
         (t (org-cycle))))
 
@@ -412,6 +432,7 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
 (use-package org
   :ensure nil
   :custom
+  (org-startup-truncated nil)               ; Default t sets truncate-lines, which stops wrapping.
   (org-fold-core-style 'overlays)
   ;; Shift/Ctrl-Shift arrows select text everywhere, like other modes.
   ;; TODO: C-c C-t, priority: C-c ,, bullets: C-c -.
@@ -453,6 +474,9 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
      (tags category-down priority-down)
      (search category-down)))
   (org-todo-keywords '((sequence "TODO(t)" "IN-PROGRESS(i)" "QUESTION(q)" "|" "DONE(d)" "CANCELLED(c@)")))
+  (org-todo-keyword-faces '(("IN-PROGRESS" . (:foreground "yellow" :weight bold))))
+  ;; Stamp CLOSED: [date time] when an item moves to a done state.
+  (org-log-done 'time)
   (org-tag-alist '(("do_now" . ?1) ("schedule" . ?2) ("delegate" . ?3) ("later" . ?4)))
   (org-agenda-custom-commands
    '(("q" "Eisenhower quadrants"
@@ -466,6 +490,7 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
                  (:name "Unknown" :anything t)))))))))
   :hook
   (org-mode . org-indent-mode)
+  (org-mode . visual-line-mode)
   :bind
   ("C-c c" . org-capture)
   ("C-c a" . org-agenda)
@@ -594,6 +619,9 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
      (?B . warning)
      (?C . success)
      (?D . shadow)))
+  ;; org-modern draws keywords as labels and ignores `org-todo-keyword-faces'.
+  (org-modern-todo-faces
+   '(("IN-PROGRESS" :background "yellow" :foreground "black")))
   ;; Same glyphs as the defaults, 30% larger so the box reads at a glance.
   (org-modern-checkbox
    '((?X . #("☑" 0 1 (face (:height 1.3))))
@@ -637,43 +665,62 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
   :hook
   (org-mode . toc-org-mode))
 
+(defun my-roam-dir-template (dir)
+  "Return the capture body for a new note in DIR under `org-roam-directory'.
+Reads DIR/.template.org, drops its property drawer and #+title line (the
+capture head supplies a fresh ID and the title), and puts the cursor on the
+first empty \"- Label: \" field.  Returns \"%?\" when DIR has no template."
+  (let ((file (expand-file-name ".template.org" (expand-file-name dir org-roam-directory))))
+    (if (not (file-readable-p file))
+        "%?"
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (when (looking-at ":PROPERTIES:\n\\(?:.*\n\\)*?:END:\n")
+          (delete-region (point) (match-end 0)))
+        (when (looking-at "#\\+title:.*\n")
+          (delete-region (point) (match-end 0)))
+        (when (re-search-forward "^- [^\n]*: $" nil t)
+          (insert "%?"))
+        (buffer-string)))))
+
 (use-package org-roam
   :ensure t
   :custom
   (org-roam-directory (file-truename "~/Documents/roam/"))
   (org-roam-completion-everywhere t)
-  (org-roam-file-exclude-regexp '("data/" "\\`Old/"))
+  (org-roam-file-exclude-regexp '("data/" "\\`Old/" "\\.template\\.org\\'"))
   ;; One template per folder, no timestamp prefix (links are by ID).
   (org-roam-capture-templates
-   '(("d" "default" plain "%?"
+   '(("d" "default" plain "%(my-roam-dir-template \".\")"
       :target (file+head "${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("p" "person" plain "%?"
+     ("p" "person" plain "%(my-roam-dir-template \"people\")"
       :target (file+head "people/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("j" "project" plain "%?"
+     ("j" "project" plain "%(my-roam-dir-template \"projects\")"
       :target (file+head "projects/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("m" "meeting" plain "%?"
+     ("m" "meeting" plain "%(my-roam-dir-template \"meetings\")"
       :target (file+head "meetings/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("c" "customer" plain "%?"
+     ("c" "customer" plain "%(my-roam-dir-template \"customers\")"
       :target (file+head "customers/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("t" "team" plain "%?"
+     ("t" "team" plain "%(my-roam-dir-template \"teams\")"
       :target (file+head "teams/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
      ("i" "jira issue" plain "%?"
       ;; Quoted list: the head must be one literal string, not (concat ...).
       :target (file+head "jira/${slug}.org" "#+title: ${title}\n- Jira: [[https://aerospike.atlassian.net/browse/${title}][${title}]]\n")
       :unnarrowed t)
-     ("r" "release" plain "%?"
+     ("r" "release" plain "%(my-roam-dir-template \"releases\")"
       :target (file+head "releases/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("P" "personal" plain "%?"
+     ("P" "personal" plain "%(my-roam-dir-template \"personal\")"
       :target (file+head "personal/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)
-     ("T" "topic" plain "%?"
+     ("T" "topic" plain "%(my-roam-dir-template \"topics\")"
       :target (file+head "topics/${slug}.org" "#+title: ${title}\n")
       :unnarrowed t)))
   :bind
@@ -717,12 +764,19 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
                                    titles))
                 (setq best (point)))))))
       best))
+  (defun my-org-roam-file-titles ()
+    "Return titles and aliases of file-level nodes, leaving out heading nodes.
+Morning-brief tasks have IDs, so every task heading is a heading node."
+    (mapcar #'car (org-roam-db-query
+                   [:select :distinct title :from nodes :where (= level 0)
+                    :union :select alias :from aliases
+                    :where (in node-id [:select id :from nodes :where (= level 0)])])))
   (defun my-org-roam-complete-everywhere ()
     (when (and org-roam-completion-everywhere
                (thing-at-point 'word)
                (not (org-in-src-block-p))
                (not (save-match-data (org-in-regexp org-link-any-re))))
-      (let ((titles (org-roam--get-titles)))
+      (let ((titles (my-org-roam-file-titles)))
         (list (my-org-roam-completion-start titles) (cdr (bounds-of-thing-at-point 'word))
               titles
               :exit-function
@@ -734,6 +788,17 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
                         "][" str "]]"))
               :exclusive 'no))))
   (advice-add 'org-roam-complete-everywhere :override #'my-org-roam-complete-everywhere)
+  (defun my-org-roam-overlay-capf ()
+    "Return the roam completion data when a title starts with the typed text.
+The inline overlay shows only a case-sensitive prefix match, and orderless
+would let a common word such as \"the\" match inside some title, which would
+hide the LLM suggestion and show nothing."
+    (when-let* (((memq 'org-roam-complete-everywhere completion-at-point-functions))
+                (data (my-org-roam-complete-everywhere))
+                (typed (buffer-substring-no-properties (nth 0 data) (nth 1 data)))
+                ((>= (length typed) 3))
+                ((seq-some (lambda (title) (string-prefix-p typed title)) (nth 2 data))))
+      data))
   ;; Autosync only sees saves from Emacs; after 5 idle minutes, also index
   ;; notes added or changed outside it (git pull, scripts).  Unchanged files
   ;; are skipped by hash, so this is cheap.

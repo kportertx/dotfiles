@@ -147,7 +147,7 @@
   ;; Full https://aerospike.atlassian.net/browse/... URLs are already handled
   ;; by hyperbole's built-in URL ibtype.
   (defconst aerospike-jira-ticket-re
-    "\\b\\(AER\\|DOCS\\|SERVER\\|QE\\|SECOPS\\|TOOLS\\|CLIENT\\)-[0-9]+"
+    "\\b\\(AER\\|DOCS\\|SERVER\\|QE\\|SECOPS\\|TOOLS\\|CLIENT\\|SUP\\|PROD\\)-[0-9]+"
     "Regex matching Aerospike Jira ticket tags.")
   (defib aerospike-jira-ticket ()
     "Open Aerospike Jira ticket at point (e.g. SERVER-971, AER-6936)."
@@ -196,6 +196,11 @@ Group 1 = path, group 2 = line number.")
     (when (and (not (region-active-p)) (ibut:at-p))
       (action-key)))
   (global-set-key [mouse-1] #'my-hyperbole-click)
+  ;; Eglot's xref identifier method returns a symbol (`symbol-at-point'), but
+  ;; Hyperbole's `smart-prog-at-tag-p' passes the result to
+  ;; `substring-no-properties', which requires a string.
+  (advice-add 'hsys-xref-identifier-at-point :filter-return
+              (lambda (id) (if (symbolp id) (and id (symbol-name id)) id)))
   ;; Visual link highlighting for Jira tickets and relative file paths.
   (defun aerospike-jira-ticket--fontify ()
     (unless (derived-mode-p 'treemacs-mode 'special-mode)
@@ -223,10 +228,26 @@ Group 1 = path, group 2 = line number.")
                default-directory)))
     (call-process "xdg-open" nil 0 nil dir)))
 
-(defun my-open-buffer-in-browser ()
-  "Open the current buffer in the default browser."
+(defun my-full-path-to-file ()
+  "Return the full path of the file backing the current buffer.
+Interactively, also copy it to the kill ring and echo it. Signal a `user-error'
+when the buffer, or its base buffer, visits no file."
   (interactive)
-  (browse-url-of-buffer))
+  (let ((path (buffer-file-name (or (buffer-base-buffer) (current-buffer)))))
+    (unless path
+      (user-error "Buffer %s is not visiting a file" (buffer-name)))
+    (when (called-interactively-p 'interactive)
+      (kill-new path)
+      (message "%s" path))
+    path))
+
+(defun my-open-in-web-browser ()
+  "Open the current buffer in the default web browser.
+Emacs 30's `browse-url-default-handlers' send non-HTML file URLs (a PNG, for
+example) to `browse-url-emacs', so bind the handlers away to reach the browser."
+  (interactive)
+  (let ((browse-url-default-handlers nil))
+    (browse-url-of-buffer)))
 
 (provide 'init-editing)
 ;;; init-editing.el ends here

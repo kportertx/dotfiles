@@ -21,5 +21,15 @@
 
 (use-package magit :ensure t)
 
+;; Review a git diff like a pull request page.  Commands: `diff-review-branch',
+;; `diff-review-find-file', `diff-review-magit-commits'.  File-buffer commands
+;; sit under the `C-c _' prefix.
+(use-package diff-review
+  :vc (:url "https://github.com/xiaoxinghu/diff-review" :rev :newest)
+  :defer t
+  :init
+  (with-eval-after-load 'magit
+    (diff-review-magit-mode)))
+
 (provide 'init-git)
 ;;; init-git.el ends here

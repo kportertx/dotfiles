@@ -110,6 +110,18 @@
   :hook
   (markdown-mode . visual-line-mode)
   (markdown-mode . variable-pitch-mode))
+;; Render the ```mermaid block at point to a PNG with the `mmdc' CLI
+;; (npm install -g @mermaid-js/mermaid-cli).  The README suggests `C-c m', but
+;; that is `consult-man' here, so use `C-c M'.
+(use-package markdown-mermaid
+  :vc (:url "https://github.com/pasunboneleve/markdown-mermaid" :rev :newest)
+  :after markdown-mode
+  :custom
+  ;; mmdc 12 dropped --width/--height, which this package still passes.
+  ;; ~/.local/bin/mmdc-compat strips them; drop it once the package is fixed.
+  (markdown-mermaid-mmdc-path (executable-find "mmdc-compat"))
+  :bind (:map markdown-mode-map
+              ("C-c M" . markdown-mermaid-preview)))
 ;; rust-ts-mode is built-in; eglot handles rust-analyzer
 (use-package rust-ts-mode
   :ensure nil
