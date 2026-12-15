@@ -9,7 +9,10 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
 
 ;; Requires: claude (claude.ai/install.sh), claude-agent-acp (npm -g)
 (use-package agent-shell
-  :ensure t
+  ;; Fork with native quota status (the `:quota' state that `init-agent-quota'
+  ;; reads).  Move :branch to "main" once the change is merged upstream.
+  :vc (:url "https://github.com/kportertx/agent-shell"
+       :branch "quota-status-update")
   :bind
   ("C-c g" . agent-shell-toggle)
   (:map agent-shell-mode-map
