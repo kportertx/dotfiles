@@ -591,6 +591,13 @@ title.  RET on a row lists where it is mentioned.  TOP limits the rows
       ("q" "Quit"        transient-quit-one)]])
   (define-key org-agenda-mode-map (kbd "@") #'my-org-agenda-transient))
 
+;; tab-bar-mode's minor-mode map binds these to tab-next and tab-previous,
+;; which shadows the org-cycle and org-shifttab bindings above whenever a
+;; second tab is open.
+(with-eval-after-load 'tab-bar
+  (keymap-unset tab-bar-mode-map "C-<tab>" t)
+  (keymap-unset tab-bar-mode-map "C-S-<tab>" t))
+
 (use-package org-super-agenda
   :ensure t
   :after org
