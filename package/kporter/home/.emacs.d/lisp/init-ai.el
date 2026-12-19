@@ -259,6 +259,9 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
 ;; extension API (buffer lists are its own documented example case).
 ;; ponytail: re-queried only on collapse/expand (TAB), not pushed live when
 ;; a shell opens/closes elsewhere; toggle the section to refresh.
+;; The body uses treemacs macros, which the byte compiler expands only if they
+;; are loaded; otherwise the .elc calls them as functions and fails at load.
+(eval-when-compile (require 'treemacs-extensions nil t))
 (with-eval-after-load 'treemacs
   (require 'treemacs-extensions)
 
