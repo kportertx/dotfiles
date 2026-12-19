@@ -9,10 +9,12 @@ session-id tag and the uniquify `<N>' disambiguator, in either order.")
 
 ;; Requires: claude (claude.ai/install.sh), claude-agent-acp (npm -g)
 (use-package agent-shell
-  ;; Fork with native quota status (the `:quota' state that `init-agent-quota'
-  ;; reads).  Move :branch to "main" once the change is merged upstream.
-  :vc (:url "https://github.com/kportertx/agent-shell"
-       :branch "quota-status-update")
+  ;; Local checkout of the fork, on whatever branch it has checked out.
+  ;; quota-status-update carries native quota status (the `:quota' state
+  ;; that `init-agent-quota' reads) and tool-call timing.  The checkout
+  ;; comes first on `load-path', ahead of the MELPA copies in elpa, which
+  ;; still supply the acp and shell-maker dependencies.
+  :load-path "~/projects/personal/agent-shell-work/agent-shell"
   :bind
   ("C-c g" . agent-shell-toggle)
   (:map agent-shell-mode-map
