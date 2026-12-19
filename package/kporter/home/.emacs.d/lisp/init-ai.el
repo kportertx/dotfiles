@@ -838,11 +838,11 @@ session starts.  A name that already has a tag is retagged, not extended."
 (add-hook 'agent-shell-mode-hook #'my-agent-shell--subscribe)
 ;;; --- end auto-resume ---
 
-(defun my-agent-shell-open-notes (&optional below)
-  "Open the current agent-shell session's ai-notes file in a split.
-The notes go to the left of the shell, or below it with a prefix argument
-BELOW.  If the notes are already in a window, select that window."
-  (interactive "P")
+(defun my-agent-shell-open-notes ()
+  "Open the current agent-shell session's ai-notes file in the selected window.
+It replaces the shell in this window, even if the notes are already shown in
+another window."
+  (interactive)
   (unless (derived-mode-p 'agent-shell-mode)
     (user-error "Not in an agent-shell buffer"))
   (let* ((id (or (agent-shell-session-id :shell-buffer (current-buffer))
@@ -852,13 +852,8 @@ BELOW.  If the notes are already in a window, select that window."
                          (format "~/Documents/roam/ai-notes/*-%s.org"
                                  (substring id 0 8))
                          t))
-                   (user-error "No ai-notes file for this session yet")))
-         (buf (find-file-noselect file)))
-    (select-window
-     (or (get-buffer-window buf)
-         (let ((win (split-window nil nil (if below 'below 'left))))
-           (set-window-buffer win buf)
-           win)))))
+                   (user-error "No ai-notes file for this session yet"))))
+    (switch-to-buffer (find-file-noselect file) nil t)))
 
 (provide 'init-ai)
 ;;; init-ai.el ends here
