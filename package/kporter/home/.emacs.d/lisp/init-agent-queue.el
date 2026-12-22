@@ -47,10 +47,18 @@
 Text properties, not the buffer's map, carry it because the stack is overlay
 text that point cannot enter.")
 
+(defcustom my-agent-queue-max-lines 5
+  "Most lines the stack shows for one queued prompt.
+Longer prompts end with a line counting the lines left out."
+  :type 'natnum
+  :group 'agent-shell)
+
 (defun my-agent-queue--format (prompts selected width)
   "Return the stack string for PROMPTS, or nil when PROMPTS is empty.
 SELECTED is the zero-based index drawn with `my-agent-queue-selected'.  Each
-line shows a prompt's first line, cut to WIDTH columns."
+prompt shows its non-blank lines, at most `my-agent-queue-max-lines' of them,
+each cut to WIDTH columns.  Every line of a prompt carries its index, so a
+click or drag on any of them acts on that prompt."
   (when prompts
     (let ((rule (propertize (concat (make-string (max 1 width) ?\u2500) "\n")
                             'face 'shadow)))
@@ -59,21 +67,34 @@ line shows a prompt's first line, cut to WIDTH columns."
        (mapconcat
         (lambda (item)
           (let* ((idx (car item))
-                 (first-line (or (car (split-string
-                                       (substring-no-properties (cdr item))
-                                       "\n" t))
-                                 ""))
-                 (line (truncate-string-to-width
-                        (format " %d  %s" (1+ idx) first-line) width nil nil t)))
-            (concat (propertize line
-                                'my-agent-queue-index idx
-                                'keymap my-agent-queue-line-map
-                                'mouse-face 'highlight
-                                'help-echo "drag: reorder, right-click: menu"
-                                'face (if (= idx selected)
-                                          'my-agent-queue-selected
-                                        'default))
-                    "\n")))
+                 (text-lines (or (seq-remove #'string-blank-p
+                                             (split-string
+                                              (substring-no-properties (cdr item))
+                                              "\n"))
+                                 (list "")))
+                 (cap (max 1 my-agent-queue-max-lines))
+                 (hidden (- (length text-lines) cap))
+                 (prefix (format " %d  " (1+ idx)))
+                 (indent (make-string (length prefix) ?\s))
+                 (lines (append
+                         (seq-map-indexed
+                          (lambda (text i) (concat (if (= i 0) prefix indent) text))
+                          (seq-take text-lines cap))
+                         (when (> hidden 0)
+                           (list (format "%s... (+%d more line%s)"
+                                         indent hidden (if (= hidden 1) "" "s")))))))
+            (mapconcat
+             (lambda (line)
+               (concat (propertize (truncate-string-to-width line width nil nil t)
+                                   'my-agent-queue-index idx
+                                   'keymap my-agent-queue-line-map
+                                   'mouse-face 'highlight
+                                   'help-echo "drag: reorder, right-click: menu"
+                                   'face (if (= idx selected)
+                                             'my-agent-queue-selected
+                                           'default))
+                       "\n"))
+             lines "")))
         (seq-map-indexed (lambda (prompt idx) (cons idx prompt)) prompts)
         "")
        rule))))
@@ -251,6 +272,84 @@ signals, the prompt returns to its old place in the queue."
     (kill-new (substring-no-properties text))
     (message "Copied queued prompt")))
 
+;;; Edit
+
+(defvar-local my-agent-queue--edit-shell nil
+  "Shell buffer whose queued prompt this edit buffer changes.")
+
+(defvar-local my-agent-queue--edit-original nil
+  "The queued prompt string being edited.
+Saving finds it with `eq', not by index, because the queue can be reordered,
+shortened, or sent while the edit is open.")
+
+(defvar my-agent-queue-edit-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'my-agent-queue-edit-finish)
+    (define-key map (kbd "C-c C-k") #'my-agent-queue-edit-cancel)
+    map)
+  "Keymap for `my-agent-queue-edit-mode'.")
+
+(define-derived-mode my-agent-queue-edit-mode text-mode "Queued-Prompt"
+  "Edit a queued agent-shell prompt.
+\\<my-agent-queue-edit-mode-map>\\[my-agent-queue-edit-finish] saves it back to the queue, \
+\\[my-agent-queue-edit-cancel] discards the edit.")
+
+(defun my-agent-queue-edit ()
+  "Edit the whole text of the selected queued prompt in its own buffer.
+Return the edit buffer."
+  (interactive)
+  (let* ((prompts (my-agent-queue--require-queue))
+         (idx (min my-agent-queue--selected (1- (length prompts))))
+         (original (nth idx prompts))
+         (shell (current-buffer))
+         (edit (generate-new-buffer
+                (format "*Queued prompt %d: %s*" (1+ idx) (buffer-name shell)))))
+    (with-current-buffer edit
+      (insert (substring-no-properties original))
+      (goto-char (point-min))
+      (my-agent-queue-edit-mode)
+      (setq my-agent-queue--edit-shell shell
+            my-agent-queue--edit-original original)
+      (setq header-line-format
+            (substitute-command-keys
+             "\\<my-agent-queue-edit-mode-map>Queued prompt: \
+\\[my-agent-queue-edit-finish] save, \\[my-agent-queue-edit-cancel] cancel")))
+    (pop-to-buffer edit '(display-buffer-below-selected (window-height . fit-window-to-buffer)))
+    edit))
+
+(defun my-agent-queue-edit-finish ()
+  "Save the edit back in place of the original queued prompt.
+Blank text removes the prompt.  When the original already left the queue
+\(sent or steered), the edited text joins the back of the queue."
+  (interactive)
+  (let ((shell my-agent-queue--edit-shell)
+        (original my-agent-queue--edit-original)
+        (text (buffer-substring-no-properties (point-min) (point-max))))
+    (unless (buffer-live-p shell)
+      (user-error "The shell is gone; the text stays here"))
+    (with-current-buffer shell
+      (let* ((prompts (map-elt agent-shell--state :pending-prompts))
+             (idx (seq-position prompts original #'eq))
+             (blank (string-empty-p (string-trim text))))
+        (map-put! agent-shell--state :pending-prompts
+                  (cond
+                   ((and idx blank)
+                    (append (seq-take prompts idx) (seq-drop prompts (1+ idx))))
+                   (idx
+                    (append (seq-take prompts idx) (list text)
+                            (seq-drop prompts (1+ idx))))
+                   (blank prompts)
+                   (t
+                    (message "That prompt was already sent; queued the edit at the back")
+                    (append prompts (list text)))))
+        (my-agent-queue--safe-refresh shell)))
+    (quit-window t)))
+
+(defun my-agent-queue-edit-cancel ()
+  "Discard the edit and leave the queue as it is."
+  (interactive)
+  (quit-window t))
+
 ;;; Reordering
 
 (defun my-agent-queue--move (from to)
@@ -325,6 +424,7 @@ A drag that starts or ends off the stack changes nothing."
                      (list "Queued prompt"
                            (list ""
                                  '("Copy" . my-agent-queue-copy)
+                                 '("Edit" . my-agent-queue-edit)
                                  '("Steer" . my-agent-queue-steer)
                                  '("Delete" . my-agent-queue-remove)
                                  '("Move up" . my-agent-queue-move-up)
@@ -338,7 +438,8 @@ A drag that starts or ends off the stack changes nothing."
   (define-key agent-shell-mode-map (kbd "M-<up>") #'my-agent-queue-select-previous)
   (define-key agent-shell-mode-map (kbd "M-<down>") #'my-agent-queue-select-next)
   (define-key agent-shell-mode-map (kbd "M-S") #'my-agent-queue-steer)
-  (define-key agent-shell-mode-map (kbd "M-K") #'my-agent-queue-remove))
+  (define-key agent-shell-mode-map (kbd "M-K") #'my-agent-queue-remove)
+  (define-key agent-shell-mode-map (kbd "M-E") #'my-agent-queue-edit))
 
 (provide 'init-agent-queue)
 ;;; init-agent-queue.el ends here
